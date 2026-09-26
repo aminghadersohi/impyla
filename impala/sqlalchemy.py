@@ -85,7 +85,6 @@ class ImpalaDDLCompiler(DDLCompiler):
         return '\n%s' % '\n'.join(table_opts)
 
 
-# Impala type compiler for Impala <= 3.4.0
 class ImpalaTypeCompiler(GenericTypeCompiler):
     # pylint: disable=unused-argument
 
@@ -99,9 +98,15 @@ class ImpalaTypeCompiler(GenericTypeCompiler):
     def visit_DATETIME(self, type_):
         return 'TIMESTAMP'
 
-    # Impala <= 3.4.0 only supports the TIMESTAMP type
     visit_TIME = visit_DATETIME
-    visit_DATE = visit_DATETIME
+
+    def visit_DATE(self, type_):
+        # Default to native DATE for offline compilation. Preserve the legacy
+        # TIMESTAMP mapping only when connected to a pre-4.0 Impala server.
+        version = self.dialect.server_version_info
+        if version is not None and version < (4, 0):
+            return 'TIMESTAMP'
+        return 'DATE'
 
     def visit_TINYINT(self, type_):
         return 'TINYINT'
@@ -181,7 +186,6 @@ class ImpalaExecutionContext(DefaultExecutionContext):
            return self._dbapi_connection.cursor(configuration=cursor_configuration)
 
 
-# Dialect to be used with Impala <= 3.4.0
 class ImpalaDialect(DefaultDialect):
     name = 'impala'
     driver = 'impala'
@@ -231,6 +235,7 @@ class ImpalaDialect(DefaultDialect):
 
     def initialize(self, connection):
         self.default_schema_name = connection.connection.default_db
+        self.server_version_info = self._get_server_version_info(connection)
 
     def _get_server_version_info(self, connection):
         raw = connection.execute(text('select version()')).scalar()
@@ -279,9 +284,14 @@ class ImpalaDialect(DefaultDialect):
         column_info = []
         # `select * from table` results in 'tablename.columnname', so strip off 'tablename.'
         for col in schema:
+            col_type = _impala_type_to_sqlalchemy_type[col[1]]
+            if col_type is DECIMAL:
+                # PEP 249 supplies precision/scale at indices 4/5; either may
+                # be None when the server does not report the qualifier.
+                col_type = DECIMAL(precision=col[4], scale=col[5])
             column_info.append({
                 'name': col[0].split('.')[-1].strip() if '.' in col[0] else col[0],
-                'type': _impala_type_to_sqlalchemy_type[col[1]],
+                'type': col_type,
                 'nullable': True,
                 'autoincrement': False})
         return column_info
