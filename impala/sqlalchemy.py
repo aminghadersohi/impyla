@@ -279,9 +279,14 @@ class ImpalaDialect(DefaultDialect):
         column_info = []
         # `select * from table` results in 'tablename.columnname', so strip off 'tablename.'
         for col in schema:
+            col_type = _impala_type_to_sqlalchemy_type[col[1]]
+            if col_type is DECIMAL:
+                # PEP 249 supplies precision/scale at indices 4/5; either may
+                # be None when the server does not report the qualifier.
+                col_type = DECIMAL(precision=col[4], scale=col[5])
             column_info.append({
                 'name': col[0].split('.')[-1].strip() if '.' in col[0] else col[0],
-                'type': _impala_type_to_sqlalchemy_type[col[1]],
+                'type': col_type,
                 'nullable': True,
                 'autoincrement': False})
         return column_info

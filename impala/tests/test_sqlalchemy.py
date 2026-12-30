@@ -12,8 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import uuid
+from unittest.mock import Mock
+
+import pytest
+
 from sqlalchemy.engine import create_engine
-from sqlalchemy import Table, Column, select, insert, text
+from sqlalchemy import Table, Column, select, insert, text, DECIMAL, inspect
+from sqlalchemy.types import to_instance
 from sqlalchemy.schema import MetaData, CreateTable
 
 from impala.sqlalchemy import STRING, INT, DOUBLE, TINYINT, DATE, VARCHAR
@@ -122,3 +128,60 @@ def test_pandas_dataframe_to_sql():
                 conn.execute(text('DROP TABLE IF EXISTS test_table'))
             except Exception:
                 pass
+
+
+@pytest.mark.parametrize('dialect_name', ['impala', 'impala4'])
+@pytest.mark.parametrize('precision,scale', [
+    (38, 18), (10, 0), (18, None), (None, None),
+])
+def test_decimal_reflection(dialect_name, precision, scale):
+    dialect = create_test_engine(dialect_name).dialect
+    connection = Mock()
+    result = connection.execute.return_value
+    result.cursor.description = [
+        ('numbers.amount', 'DECIMAL', None, None, precision, scale, None),
+        ('numbers.whole', 'DECIMAL', None, None, 10, 0, None),
+        ('numbers.id', 'INT', None, None, None, None, None),
+    ]
+    columns = dialect.get_columns(connection, 'numbers', schema='default')
+    # Inspector also converts bare type classes to instances. Check the
+    # metadata first, so the negative control fails on the lost qualifiers.
+    amount = to_instance(columns[0]['type'])
+    assert (amount.precision, amount.scale) == (precision, scale)
+    whole = to_instance(columns[1]['type'])
+    assert (whole.precision, whole.scale) == (10, 0)
+    assert isinstance(columns[0]['type'], DECIMAL)
+    assert isinstance(columns[1]['type'], DECIMAL)
+    assert columns[0]['type'] is not columns[1]['type']
+    assert columns[2]['type'] is INT
+    assert [col['name'] for col in columns] == ['amount', 'whole', 'id']
+    assert all(col['nullable'] and not col['autoincrement'] for col in columns)
+    assert str(connection.execute.call_args.args[0]) == (
+        'SELECT * FROM default.numbers LIMIT 0')
+    result.fetchall.assert_called_once_with()
+
+
+@pytest.mark.parametrize('dialect_name', ['impala', 'impala4'])
+def test_decimal_reflection_live(request, dialect_name):
+    if not request.config.getoption('--connect'):
+        pytest.skip('--connect not requested')
+    engine = create_test_engine(dialect_name)
+    table_name = 'decimal_type_' + uuid.uuid4().hex
+    try:
+        with engine.connect() as connection:
+            # Native DDL isolates reflection from the SQLAlchemy type compiler.
+            connection.execute(text(
+                'CREATE TABLE %s (amount DECIMAL(38,18), whole DECIMAL(10,0))'
+                % table_name))
+            result = connection.execute(text(
+                'SELECT * FROM %s LIMIT 0' % table_name))
+            description = result.cursor.description
+            result.fetchall()
+            assert [(col[4], col[5]) for col in description] == [(38, 18), (10, 0)]
+            columns = inspect(connection).get_columns(table_name)
+            assert [(col['type'].precision, col['type'].scale)
+                    for col in columns] == [(38, 18), (10, 0)]
+    finally:
+        with engine.connect() as connection:
+            connection.execute(text('DROP TABLE IF EXISTS %s' % table_name))
+        engine.dispose()
