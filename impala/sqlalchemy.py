@@ -28,6 +28,7 @@ from sqlalchemy import text
 
 
 registry.register('impala', 'impala.sqlalchemy', 'ImpalaDialect')
+registry.register('impala3', 'impala.sqlalchemy', 'Impala3Dialect')
 registry.register('impala4', 'impala.sqlalchemy', 'Impala4Dialect')
 
 
@@ -85,6 +86,8 @@ class ImpalaDDLCompiler(DDLCompiler):
         return '\n%s' % '\n'.join(table_opts)
 
 
+# Default type compiler. Assumes the DATE type, which Impala supports since
+# 3.3 - https://issues.apache.org/jira/browse/IMPALA-6169
 class ImpalaTypeCompiler(GenericTypeCompiler):
     # pylint: disable=unused-argument
 
@@ -101,11 +104,6 @@ class ImpalaTypeCompiler(GenericTypeCompiler):
     visit_TIME = visit_DATETIME
 
     def visit_DATE(self, type_):
-        # Default to native DATE for offline compilation. Preserve the legacy
-        # TIMESTAMP mapping only when connected to a pre-4.0 Impala server.
-        version = self.dialect.server_version_info
-        if version is not None and version < (4, 0):
-            return 'TIMESTAMP'
         return 'DATE'
 
     def visit_TINYINT(self, type_):
@@ -121,11 +119,16 @@ class ImpalaTypeCompiler(GenericTypeCompiler):
         return 'STRING'
 
 
-# Impala type compiler for Impala >= 4.0
+# Type compiler for old Impala versions without the DATE type (<= 3.2).
+# Compiles DATE to TIMESTAMP, as the default dialect did in impyla <= 0.24.
+class Impala3TypeCompiler(ImpalaTypeCompiler):
+    visit_DATE = ImpalaTypeCompiler.visit_DATETIME
+
+
+# Kept for backward compatibility; same as the default ImpalaTypeCompiler.
 class Impala4TypeCompiler(ImpalaTypeCompiler):
-    # Impala >= 4.0 supports the DATE type - https://issues.apache.org/jira/browse/IMPALA-6169
-    def visit_DATE(self, type_):
-        return 'DATE'
+    pass
+
 
 class ImpalaIdentifierPreparer(IdentifierPreparer):
     # https://github.com/cloudera/Impala/blob/master/fe/src/main/jflex/sql-scanner.flex
@@ -235,7 +238,6 @@ class ImpalaDialect(DefaultDialect):
 
     def initialize(self, connection):
         self.default_schema_name = connection.connection.default_db
-        self.server_version_info = self._get_server_version_info(connection)
 
     def _get_server_version_info(self, connection):
         raw = connection.execute(text('select version()')).scalar()
@@ -284,14 +286,9 @@ class ImpalaDialect(DefaultDialect):
         column_info = []
         # `select * from table` results in 'tablename.columnname', so strip off 'tablename.'
         for col in schema:
-            col_type = _impala_type_to_sqlalchemy_type[col[1]]
-            if col_type is DECIMAL:
-                # PEP 249 supplies precision/scale at indices 4/5; either may
-                # be None when the server does not report the qualifier.
-                col_type = DECIMAL(precision=col[4], scale=col[5])
             column_info.append({
                 'name': col[0].split('.')[-1].strip() if '.' in col[0] else col[0],
-                'type': col_type,
+                'type': _impala_type_to_sqlalchemy_type[col[1]],
                 'nullable': True,
                 'autoincrement': False})
         return column_info
@@ -315,7 +312,20 @@ class ImpalaDialect(DefaultDialect):
         pass
 
 
-# Dialect to be used with Impala >= 4.0
+# Dialect for old Impala versions without the DATE type (<= 3.2). Keeps the
+# behavior of the default dialect in impyla <= 0.24: DATE compiles to TIMESTAMP.
+class Impala3Dialect(ImpalaDialect):
+    name = 'impala3'
+    driver = 'impala3'
+    type_compiler = Impala3TypeCompiler
+
+    # disable supports_statement_cache explicitly to avoid warning in sqlalchemy.
+    # TODO: it is not clear whether it would be safe to enable, needs more research
+    supports_statement_cache = False
+
+
+# Dialect to be used with Impala >= 4.0. Same as the default ImpalaDialect,
+# kept for backward compatibility.
 class Impala4Dialect(ImpalaDialect):
     name = 'impala4'
     driver = 'impala4'

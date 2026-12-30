@@ -46,6 +46,7 @@ Issues = "https://github.com/cloudera/impyla/issues"
 
 [project.entry-points."sqlalchemy.dialects"]
 impala = "impala.sqlalchemy:ImpalaDialect"
+impala3 = "impala.sqlalchemy:Impala3Dialect"
 impala4 = "impala.sqlalchemy:Impala4Dialect"
 
 [tool.setuptools.packages.find]
